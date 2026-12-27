@@ -1,0 +1,6 @@
+apiVersion: v2
+name: ftsdb
+description: Helm chart for FTSDB (Prometheus + Loki + Alerting Rules engine on FStore)
+type: application
+version: 0.3.0
+appVersion: "0.3.0"

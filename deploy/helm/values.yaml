@@ -1,0 +1,18 @@
+replicaCount: 2
+image:
+  repository: ghcr.io/youyou-myheart/ftsdb
+  tag: "0.3.0"
+  pullPolicy: IfNotPresent
+
+fstore:
+  master: "fstore-master:8100"
+  hotPool: "default"
+  coldPool: "ec_cold"
+
+ftsdb:
+  port: 9300
+  shards: 4
+  autoSealSamples: 50000
+  autoSealInterval: "60s"
+  ruleEvalInterval: "15s"
+  retention: "168h"

@@ -19,6 +19,7 @@ import (
 	"github.com/youyou-myheart/fstore-rsm/pkg/httpx"
 	"github.com/youyou-myheart/fstore-rsm/pkg/storage"
 	"github.com/youyou-myheart/ftsdb/internal/logs"
+	"github.com/youyou-myheart/ftsdb/internal/rules"
 	"github.com/youyou-myheart/ftsdb/internal/tsdb"
 )
 
@@ -28,13 +29,14 @@ func main() {
 	master := flag.String("fstore-master", os.Getenv("FSTORE_MASTER"), "FStore FMaster endpoint (empty = memory backend)")
 	hotPool := flag.String("fstore-hot-pool", os.Getenv("FSTORE_HOT_POOL"), "FStore hot pool name")
 	coldPool := flag.String("fstore-cold-pool", os.Getenv("FSTORE_COLD_POOL"), "optional FStore cold EC pool name")
-	shards := flag.Int("shards", 1, "number of horizontal TSDB RSM shards")
+	shards := flag.Int("shards", 1, "number of horizontal TSDB & Logs RSM shards")
 	authMode := flag.String("authority", "kv", "RSM authority mode: kv | fha")
 	fhaShard := flag.Uint("fha-shard", 201, "FHA shard ID when --authority=fha")
 	fhaVoters := flag.String("fha-voters", "", "comma-separated 5 FHA voter IDs when --authority=fha")
 	fhaBootstrap := flag.Bool("fha-bootstrap", false, "bootstrap FHA group on startup")
 	autoSealSamples := flag.Int("auto-seal-samples", 0, "auto-seal TSDB head when sample count reaches threshold (0=manual)")
 	autoSealInterval := flag.Duration("auto-seal-interval", 0, "optional periodic maintenance/compaction interval")
+	ruleInterval := flag.Duration("rule-eval-interval", 15*time.Second, "recording/alerting rule evaluation interval")
 	retention := flag.Duration("retention", 0, "optional block/log TTL retention duration (0=forever)")
 	authToken := flag.String("auth-token", os.Getenv("API_AUTH_TOKEN"), "optional Bearer/API-Key auth token")
 	rateRPS := flag.Float64("rate-limit-rps", 0, "optional per-tenant RPS rate limit (0=disabled)")
@@ -99,25 +101,20 @@ func main() {
 	}
 	defer tsEng.Close(context.Background())
 
-	var logAuth authority.Authority
-	if authFactory != nil {
-		logAuth, err = authFactory("ftsdb-logs-0")
-		if err != nil {
-			log.Fatalf("open logs authority: %v", err)
-		}
-	}
-	logEng, err := logs.Open(ctx, logs.Options{
+	logEng, err := logs.OpenSharded(ctx, *shards, logs.Options{
 		Backend:    backend,
 		NodeID:     *nodeID,
 		Address:    *listen,
-		Authority:  logAuth,
 		ColdChunks: true,
 		Retention:  *retention,
-	})
+	}, authFactory)
 	if err != nil {
 		log.Fatalf("open logs: %v", err)
 	}
 	defer logEng.Close(context.Background())
+
+	ruleEng := rules.New(tsEng)
+	ruleEng.Start(ctx, *ruleInterval)
 
 	mw := httpx.NewMiddleware(httpx.Config{
 		Service:      "ftsdb",
@@ -135,7 +132,9 @@ func main() {
 		fmt.Fprintf(w, "ftsdb_sealed_blocks_total %d\n", tsEng.TotalBlocks())
 		fmt.Fprintf(w, "ftsdb_shards %d\n", tsEng.ShardCount())
 		fmt.Fprintf(w, "ftsdb_ingested_log_lines_total %d\n", logEng.TotalLines())
-		fmt.Fprintf(w, "ftsdb_log_cache_hits_total %d\n", logEng.CacheStats().Hits)
+		fmt.Fprintf(w, "ftsdb_log_cache_hits_total %d\n", logEng.CacheHits())
+		fmt.Fprintf(w, "ftsdb_rule_evaluations_total %d\n", ruleEng.TotalEvaluations())
+		fmt.Fprintf(w, "ftsdb_alerts_fired_total %d\n", ruleEng.TotalFires())
 		mw.WritePrometheusMetrics(w)
 	})
 	mux.HandleFunc("POST /api/v1/write", func(w http.ResponseWriter, r *http.Request) {
@@ -180,7 +179,11 @@ func main() {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": res}})
+		var payload any = res
+		if r.URL.Query().Get("format") == "prometheus" {
+			payload = tsdb.FormatPrometheusVector(res)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": payload}})
 	})
 	mux.HandleFunc("GET /api/v1/query_range", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("query")
@@ -195,7 +198,11 @@ func main() {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": res}})
+		var payload any = res
+		if r.URL.Query().Get("format") == "prometheus" {
+			payload = tsdb.FormatPrometheusMatrix(res)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": payload}})
 	})
 	mux.HandleFunc("GET /api/v1/labels", func(w http.ResponseWriter, r *http.Request) {
 		names, err := tsEng.LabelNames(r.Context())
@@ -227,6 +234,34 @@ func main() {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": res})
 	})
+	// Alerting & Recording Rules API
+	mux.HandleFunc("GET /api/v1/rules", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"rules": ruleEng.ListRules()}})
+	})
+	mux.HandleFunc("POST /api/v1/rules", func(w http.ResponseWriter, r *http.Request) {
+		var rule rules.Rule
+		if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := ruleEng.UpsertRule(rule); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(rule)
+	})
+	mux.HandleFunc("DELETE /api/v1/rules/{name}", func(w http.ResponseWriter, r *http.Request) {
+		ruleEng.DeleteRule(r.PathValue("name"))
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /api/v1/rules/eval", func(w http.ResponseWriter, r *http.Request) {
+		firing, rec := ruleEng.EvalOnce(r.Context(), time.Now().UnixMilli())
+		_ = json.NewEncoder(w).Encode(map[string]any{"firing": firing, "recorded": rec})
+	})
+	mux.HandleFunc("GET /api/v1/alerts", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"alerts": ruleEng.ActiveAlerts()}})
+	})
 	mux.HandleFunc("POST /api/v1/admin/seal", func(w http.ResponseWriter, r *http.Request) {
 		cold := r.URL.Query().Get("cold") != "false"
 		blks, err := tsEng.SealAll(r.Context(), cold)
@@ -255,9 +290,10 @@ func main() {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		logTrim, _ := logEng.EnforceRetention(r.Context())
+		logTrim, _ := logEng.EnforceRetentionAll(r.Context())
 		_ = json.NewEncoder(w).Encode(map[string]any{"trimmed_tsdb_blocks": tsTrim, "trimmed_log_chunks": logTrim})
 	})
+	// Loki Logs API (Sharded + LogQL + Labels + Live Tail SSE)
 	mux.HandleFunc("POST /loki/api/v1/push", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			RequestID string           `json:"request_id,omitempty"`
@@ -272,6 +308,22 @@ func main() {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /loki/api/v1/labels", func(w http.ResponseWriter, r *http.Request) {
+		names, err := logEng.LabelNames(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": names})
+	})
+	mux.HandleFunc("GET /loki/api/v1/label/{name}/values", func(w http.ResponseWriter, r *http.Request) {
+		vals, err := logEng.LabelValues(r.Context(), r.PathValue("name"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": vals})
 	})
 	mux.HandleFunc("GET /loki/api/v1/query_range", func(w http.ResponseWriter, r *http.Request) {
 		start, _ := strconv.ParseInt(r.URL.Query().Get("start"), 10, 64)
@@ -304,14 +356,62 @@ func main() {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"result": res}})
 	})
+	mux.HandleFunc("GET /loki/api/v1/tail", func(w http.ResponseWriter, r *http.Request) {
+		logql := r.URL.Query().Get("query")
+		if logql == "" {
+			http.Error(w, "query is required", http.StatusBadRequest)
+			return
+		}
+		startNS, _ := strconv.ParseInt(r.URL.Query().Get("start"), 10, 64)
+		maxEvents, _ := strconv.Atoi(r.URL.Query().Get("max_events"))
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		flusher, _ := w.(http.Flusher)
+		sent := 0
+		ticker := time.NewTicker(300 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			streams, _, err := logEng.QueryLogQL(r.Context(), logql, startNS, 0, 100)
+			if err == nil {
+				for _, s := range streams {
+					for _, e := range s.Entries {
+						if e.TimestampNS >= startNS {
+							startNS = e.TimestampNS + 1
+						}
+						raw, _ := json.Marshal(map[string]any{"stream": s.Labels, "entry": e})
+						fmt.Fprintf(w, "data: %s\n\n", raw)
+						sent++
+						if maxEvents > 0 && sent >= maxEvents {
+							if flusher != nil {
+								flusher.Flush()
+							}
+							return
+						}
+					}
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	})
 	mux.HandleFunc("POST /loki/api/v1/admin/seal", func(w http.ResponseWriter, r *http.Request) {
 		cold := r.URL.Query().Get("cold") != "false"
-		ch, err := logEng.SealChunk(r.Context(), cold)
+		chs, err := logEng.SealAll(r.Context(), cold)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"chunk": ch})
+		var first *logs.LogChunkMeta
+		if len(chs) > 0 {
+			first = chs[0]
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"chunk": first, "chunks": chs})
 	})
 
 	log.Printf("ftsdb (%s) listening on %s (shards=%d fstore-master=%q authority=%s)", *nodeID, *listen, *shards, *master, *authMode)

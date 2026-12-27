@@ -1,4 +1,4 @@
 github.com/youyou-myheart/FStore/bindings/go v0.0.0-20261225092933-34d706eda290 h1:5aB+2MSV4WBZvV0teMpKj0vBCPLaFKbIo0eUIW2DyMY=
 github.com/youyou-myheart/FStore/bindings/go v0.0.0-20261225092933-34d706eda290/go.mod h1:QH1apYy+HrifGVNbJmwuWSVIJCBOf9xkY1/aSBuCluI=
-github.com/youyou-myheart/fstore-rsm v0.2.0 h1:rjxKM/BZM5iDcb5yw+gKZavDh7i7owNUCEAtahRtNyo=
-github.com/youyou-myheart/fstore-rsm v0.2.0/go.mod h1:oDzfXh1wramnj84U4zSJWU/2wn4VjS0w/bFr1PHx12o=
+github.com/youyou-myheart/fstore-rsm v0.3.0 h1:seYC236o9Q8ULyXjXQ6+TSrslOt5TskCiUUk3uaZBfg=
+github.com/youyou-myheart/fstore-rsm v0.3.0/go.mod h1:oDzfXh1wramnj84U4zSJWU/2wn4VjS0w/bFr1PHx12o=

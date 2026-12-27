@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}-ftsdb
+spec:
+  serviceName: {{ .Release.Name }}-ftsdb
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-ftsdb
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-ftsdb
+    spec:
+      containers:
+        - name: ftsdb
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          args:
+            - "--listen=:{{ .Values.ftsdb.port }}"
+            - "--shards={{ .Values.ftsdb.shards }}"
+            - "--auto-seal-samples={{ .Values.ftsdb.autoSealSamples }}"
+            - "--auto-seal-interval={{ .Values.ftsdb.autoSealInterval }}"
+            - "--rule-eval-interval={{ .Values.ftsdb.ruleEvalInterval }}"
+            - "--retention={{ .Values.ftsdb.retention }}"
+            - "--fstore-master={{ .Values.fstore.master }}"
+            - "--fstore-hot-pool={{ .Values.fstore.hotPool }}"
+            - "--fstore-cold-pool={{ .Values.fstore.coldPool }}"
+          ports:
+            - name: http
+              containerPort: {{ .Values.ftsdb.port }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.ftsdb.port }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-ftsdb
+spec:
+  selector:
+    app: {{ .Release.Name }}-ftsdb
+  ports:
+    - name: http
+      port: {{ .Values.ftsdb.port }}
+      targetPort: {{ .Values.ftsdb.port }}

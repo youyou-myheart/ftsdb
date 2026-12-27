@@ -29,3 +29,13 @@
   - 新增 `POST /api/v1/remote_write`（零依赖纯 Go Snappy + `prompb.WriteRequest` 解码）、`GET /api/v1/query`、`GET /api/v1/labels`、`GET /api/v1/label/{name}/values`、`GET /api/v1/series`。
 - **Loki 日志引擎全面对齐 TSDB 优化**：补齐倒排索引、双 512-bit Label + Token/Trigram Bloom 剪枝、`pkg/lru` 缓存，以及完整 **LogQL 解析器**（`{k="v",k=~"re"} |= "inc" != "exc" |~ "re" | json` 与 `count_over_time(...)`）。
 - **多 Shard 水平扩展 + 并行冷块查询 + FHA & 治理**：支持 `--shards=N` 哈希分片与 Scatter-Gather 并发查询、冷块 Worker Pool 并发读取、`--authority=fha`、`httpx` 鉴权限流与 `Dockerfile`/`docker-compose.yml`。
+
+
+---
+
+## v0.3.0 告警与预聚合规则、多 Shard 日志、Loki 实时流与 Helm
+
+- **Prometheus 告警与预聚合规则引擎（`internal/rules`）**：支持 Recording Rules（将 PromQL 聚合结果回写为新指标）与 Alerting Rules（`pending` → `firing` 持续时长判定 + Webhook 告警推送），暴露 `/api/v1/rules`、`/api/v1/rules/eval`、`/api/v1/alerts`。
+- **PromQL 深度扩展与 Grafana 原生线格式**：新增 `histogram_quantile(q, ...)`、`topk`/`bottomk`、`stddev`、`abs`/`ceil`/`floor`；`/api/v1/query` 与 `/api/v1/query_range` 支持 `?format=prometheus` 返回标准 `[unixSec, "valueStr"]` 矩阵/向量格式。
+- **多 Shard 日志引擎（`ShardedLogEngine`）与 Loki 实时 Tail**：日志写入与 LogQL 查询同样支持 `--shards=N` 水平分片并发 Scatter-Gather，新增 `/loki/api/v1/labels`、`/loki/api/v1/label/{name}/values` 与 `/loki/api/v1/tail`（SSE 实时日志推送）。
+- **Kubernetes Helm Chart**：新增 `deploy/helm/` StatefulSet 部署模板。

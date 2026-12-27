@@ -391,8 +391,8 @@ type ParsedQuery struct {
 
 var (
 	promMatcherRe = regexp.MustCompile(`([a-zA-Z_][a-zA-Z0-9_]*)\s*(=~|!~|!=|=)\s*"([^"]*)"`)
-	promGroupRe   = regexp.MustCompile(`^(sum|avg|min|max|count)\s+(by|without)\s*\(([^)]*)\)\s*\((.*)\)$`)
-	promGroupPost = regexp.MustCompile(`^(sum|avg|min|max|count)\s*\((.*)\)\s+(by|without)\s*\(([^)]*)\)$`)
+	promGroupRe   = regexp.MustCompile(`^(sum|avg|min|max|count|stddev)\s+(by|without)\s*\(([^)]*)\)\s*\((.*)\)$`)
+	promGroupPost = regexp.MustCompile(`^(sum|avg|min|max|count|stddev)\s*\((.*)\)\s+(by|without)\s*\(([^)]*)\)$`)
 )
 
 func splitTopLevelBinOp(expr string) (left, op, right string, ok bool) {
@@ -502,8 +502,38 @@ func ParsePromQL(expr string) (ParsedQuery, error) {
 		pq.Agg = "quantile"
 		pq.Param = q
 		expr = strings.TrimSpace(inner[comma+1:])
+	} else if strings.HasPrefix(expr, "histogram_quantile(") && strings.HasSuffix(expr, ")") {
+		inner := strings.TrimSpace(expr[len("histogram_quantile(") : len(expr)-1])
+		comma := strings.IndexByte(inner, ',')
+		if comma <= 0 {
+			return ParsedQuery{}, errors.New("histogram_quantile requires (q, expr)")
+		}
+		q, err := strconv.ParseFloat(strings.TrimSpace(inner[:comma]), 64)
+		if err != nil || q < 0 || q > 1 {
+			return ParsedQuery{}, errors.New("invalid histogram_quantile parameter")
+		}
+		pq.Agg = "histogram_quantile"
+		pq.Param = q
+		expr = strings.TrimSpace(inner[comma+1:])
+	} else if (strings.HasPrefix(expr, "topk(") || strings.HasPrefix(expr, "bottomk(")) && strings.HasSuffix(expr, ")") {
+		fn := "topk"
+		if strings.HasPrefix(expr, "bottomk(") {
+			fn = "bottomk"
+		}
+		inner := strings.TrimSpace(expr[len(fn)+1 : len(expr)-1])
+		comma := strings.IndexByte(inner, ',')
+		if comma <= 0 {
+			return ParsedQuery{}, errors.New(fn + " requires (k, expr)")
+		}
+		kVal, err := strconv.ParseFloat(strings.TrimSpace(inner[:comma]), 64)
+		if err != nil || kVal <= 0 {
+			return ParsedQuery{}, errors.New("invalid " + fn + " k parameter")
+		}
+		pq.Agg = fn
+		pq.Param = kVal
+		expr = strings.TrimSpace(inner[comma+1:])
 	} else {
-		for _, fn := range []string{"sum", "avg", "min", "max", "count", "irate", "increase", "rate"} {
+		for _, fn := range []string{"sum", "avg", "min", "max", "count", "stddev", "abs", "ceil", "floor", "irate", "increase", "rate"} {
 			prefix := fn + "("
 			if strings.HasPrefix(expr, prefix) && strings.HasSuffix(expr, ")") {
 				pq.Agg = fn
@@ -1248,6 +1278,52 @@ func applyAgg(pq ParsedQuery, series []SeriesData) []SeriesData {
 		return nil
 	}
 	switch pq.Agg {
+	case "abs", "ceil", "floor":
+		out := make([]SeriesData, len(series))
+		for i, s := range series {
+			sp := make([]Sample, len(s.Samples))
+			for j, pt := range s.Samples {
+				v := pt.Value
+				switch pq.Agg {
+				case "abs":
+					v = math.Abs(v)
+				case "ceil":
+					v = math.Ceil(v)
+				case "floor":
+					v = math.Floor(v)
+				}
+				sp[j] = Sample{TimestampMS: pt.TimestampMS, Value: v}
+			}
+			out[i] = SeriesData{Labels: s.Labels, Samples: sp}
+		}
+		return out
+
+	case "topk", "bottomk":
+		k := int(pq.Param)
+		if k <= 0 {
+			return nil
+		}
+		cp := append([]SeriesData(nil), series...)
+		lastVal := func(s SeriesData) float64 {
+			if len(s.Samples) == 0 {
+				return 0
+			}
+			return s.Samples[len(s.Samples)-1].Value
+		}
+		sort.Slice(cp, func(i, j int) bool {
+			if pq.Agg == "topk" {
+				return lastVal(cp[i]) > lastVal(cp[j])
+			}
+			return lastVal(cp[i]) < lastVal(cp[j])
+		})
+		if len(cp) > k {
+			cp = cp[:k]
+		}
+		return cp
+
+	case "histogram_quantile":
+		return evalHistogramQuantile(pq.Param, series)
+
 	case "rate", "irate", "increase":
 		out := make([]SeriesData, 0, len(series))
 		for _, s := range series {
@@ -1346,6 +1422,18 @@ func applyAgg(pq ParsedQuery, series []SeriesData) []SeriesData {
 				}
 			case "count":
 				v = float64(len(vals))
+			case "stddev":
+				var sum float64
+				for _, x := range vals {
+					sum += x
+				}
+				mean := sum / float64(len(vals))
+				var sq float64
+				for _, x := range vals {
+					d := x - mean
+					sq += d * d
+				}
+				v = math.Sqrt(sq / float64(len(vals)))
 			case "quantile":
 				cp := append([]float64(nil), vals...)
 				sort.Float64s(cp)
