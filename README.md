@@ -1,20 +1,24 @@
 # `FTSDB` — Cloud-Native Time-Series & Log Observability Engine on `FStore` + `fstore-rsm`
 
-`FTSDB` 是基于 [`FStore`](https://github.com/youyou-myheart/FStore) 与 [`fstore-rsm`](../fstore-rsm) 构建的存算分离时序指标（Metrics）与日志（Logs）统一观测引擎，可直接作为 `FStore / fos / FFS / vecdb / FStream` 全家桶的自托管监控后端。
+`FTSDB` 是基于 [`FStore`](https://github.com/youyou-myheart/FStore) 与 [`fstore-rsm`](https://github.com/youyou-myheart/fstore-rsm) 构建的存算分离时序指标（Metrics / PromQL）与日志（Logs / Loki）统一观测存储引擎，可直接作为 `FStore / fos / FFS / vecdb / FStream` 全家桶的自托管监控后端。
 
-## 核心架构特性
+## 文档目录（`doc/`）
 
-- **双引擎合一（Metrics + Logs）**：
-  - **Metrics 引擎 (`internal/tsdb`)**：支持 Prometheus 风格标签写入、倒排标签索引（`=`, `!=`, `=~`, `!~`）、PromQL 子集查询（Instant / Range、`sum`/`avg`/`min`/`max`/`count` 聚合与 `rate`）、**Delta-of-Delta + Zlib 紧凑块编码**。
-  - **Logs 引擎 (`internal/logs`)**：兼容 Loki Push/Query Range 接口，支持流标签匹配与正文过滤（包含/排除/正则）。
-- **不可变时间窗口封存 + FStore 原生 RS EC 冷分层**：
-  - 热写入经 `fstore-rsm` Group-Commit WAL 实时落盘保证零丢数；
-  - 历史时间窗口一键/自动封存为不可变 Block Blob 下沉至 **FStore Cold RS EC Space**（1.5× 冗余），查询按 `[MinTS, MaxTS]` 精确剪枝并透明合并冷热数据。
-- **零丢数崩溃恢复**：节点重启后从 FStore Checkpoint + WAL 精确恢复全部热 Head、冷块索引与日志流。
+| 文档 | 内容说明（概要 + 详细） |
+| :--- | :--- |
+| [doc/README.md](doc/README.md) | 项目概要总览、双引擎架构速查与文档导航 |
+| [doc/architecture.md](doc/architecture.md) | 倒排标签索引、512-bit 块级 Bloom 剪枝、`FTS1` 压缩块编码、不可变块缓存与冷热 EC 分层详细设计 |
+| [doc/features.md](doc/features.md) | 特性总览矩阵、PromQL 支持范围、Loki 日志查询与冷热一致性边界 |
+| [doc/testing.md](doc/testing.md) | UT / CI 流水线 / 准入测试门禁 / E2E / 故障注入与真实 9 节点 FStore `SIGKILL` 演练手册 |
+| [doc/performance.md](doc/performance.md) | 性能剖析与优化报告（单调写 **435× 提速**，高基数点查 **229× 提速**，冷块查询 **120× 提速**） |
+| [doc/usage.md](doc/usage.md) | 快速启动、完整 Prometheus/Loki HTTP API 示例、Linux FStore 生产部署与运维指南 |
 
-## 快速运行
+## 快速开始
 
 ```bash
-go test -race -v ./...
-CGO_ENABLED=1 go test -race -tags="fstore fha" -v ./...
+# 运行完整本地 CI 流水线（vet + UT + E2E + Fault + Gate + Bench）
+make pipeline
+
+# Linux 真实 FStore + FHA 编译
+CGO_ENABLED=1 go build -tags="fstore fha" -o bin/ftsdb ./cmd/ftsdb
 ```

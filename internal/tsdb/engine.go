@@ -40,6 +40,59 @@ type BlockMeta struct {
 	ByteLength  uint64       `json:"byte_length"`
 	SeriesCount int          `json:"series_count"`
 	SampleCount int          `json:"sample_count"`
+	LabelBloom  [8]uint64    `json:"label_bloom,omitempty"` // 512-bit Bloom filter over "k=v" label pairs
+}
+
+func bloomHash(k, v string) (uint64, uint64) {
+	const (
+		offset uint64 = 14695981039346656037
+		prime  uint64 = 1099511628211
+	)
+	h1 := offset
+	for i := 0; i < len(k); i++ {
+		h1 ^= uint64(k[i])
+		h1 *= prime
+	}
+	h1 ^= '='
+	h1 *= prime
+	for i := 0; i < len(v); i++ {
+		h1 ^= uint64(v[i])
+		h1 *= prime
+	}
+	h2 := (h1 >> 32) | (h1 << 32) ^ 0x9e3779b97f4a7c15
+	return h1, h2
+}
+
+func bloomAdd(b *[8]uint64, k, v string) {
+	h1, h2 := bloomHash(k, v)
+	for i := uint64(0); i < 4; i++ {
+		bit := (h1 + i*h2) & 511
+		b[bit>>6] |= 1 << (bit & 63)
+	}
+}
+
+func bloomMayContain(b *[8]uint64, k, v string) bool {
+	// Empty zero bloom (legacy blocks) conservatively returns true.
+	if *b == ([8]uint64{}) {
+		return true
+	}
+	h1, h2 := bloomHash(k, v)
+	for i := uint64(0); i < 4; i++ {
+		bit := (h1 + i*h2) & 511
+		if (b[bit>>6] & (1 << (bit & 63))) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func blockMayMatch(blk *BlockMeta, matchers []LabelMatcher) bool {
+	for _, m := range matchers {
+		if m.Op == "=" && !bloomMayContain(&blk.LabelBloom, m.Name, m.Value) {
+			return false
+		}
+	}
+	return true
 }
 
 type tsOp struct {
@@ -126,10 +179,24 @@ func (f *tsFSM) Apply(_ uint64, payload []byte) ([]byte, error) {
 				f.head[key] = hs
 				f.indexSeriesLocked(key, lbl)
 			}
+			needSort := false
+			var lastTS int64 = math.MinInt64
+			if len(hs.Samples) > 0 {
+				lastTS = hs.Samples[len(hs.Samples)-1].TimestampMS
+			}
+			for _, sp := range ws.Samples {
+				if sp.TimestampMS < lastTS {
+					needSort = true
+				} else {
+					lastTS = sp.TimestampMS
+				}
+			}
 			hs.Samples = append(hs.Samples, ws.Samples...)
-			sort.Slice(hs.Samples, func(i, j int) bool {
-				return hs.Samples[i].TimestampMS < hs.Samples[j].TimestampMS
-			})
+			if needSort {
+				sort.Slice(hs.Samples, func(i, j int) bool {
+					return hs.Samples[i].TimestampMS < hs.Samples[j].TimestampMS
+				})
+			}
 		}
 		return nil, nil
 
@@ -297,12 +364,31 @@ func ParsePromQL(expr string) (ParsedQuery, error) {
 	return pq, nil
 }
 
+type cachedBlock struct {
+	series   []SeriesData
+	postings map[string][]int // "k=v" -> indices in series
+}
+
+func buildCachedBlock(series []SeriesData) *cachedBlock {
+	p := make(map[string][]int)
+	for i, s := range series {
+		for k, v := range s.Labels {
+			pk := k + "=" + v
+			p[pk] = append(p[pk], i)
+		}
+	}
+	return &cachedBlock{series: series, postings: p}
+}
+
 // Engine is the FStore-backed Time-Series Database engine.
 type Engine struct {
-	backend storage.Backend
-	fsm     *tsFSM
-	rsm     *rsm.Engine
-	reqSeq  atomic.Uint64
+	backend    storage.Backend
+	fsm        *tsFSM
+	rsm        *rsm.Engine
+	reqSeq     atomic.Uint64
+	blkCacheMu sync.RWMutex
+	blkCache   map[uint64]*cachedBlock
+	blkMax     int
 
 	totalSamples atomic.Uint64
 	totalBlocks  atomic.Uint64
@@ -346,14 +432,19 @@ func Open(ctx context.Context, o Options) (*Engine, error) {
 		Authority:       auth,
 		StateMachine:    fsm,
 		MaxBatchOps:     512,
-		BatchLinger:     2 * time.Millisecond,
 		SegmentMaxBytes: 16 << 20,
 		ColdCheckpoints: o.ColdBlocks,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{backend: o.Backend, fsm: fsm, rsm: eng}, nil
+	return &Engine{
+		backend:  o.Backend,
+		fsm:      fsm,
+		rsm:      eng,
+		blkCache: make(map[uint64]*cachedBlock),
+		blkMax:   64,
+	}, nil
 }
 
 func (e *Engine) nextReq(op string) string {
@@ -423,6 +514,12 @@ func (e *Engine) SealBlock(ctx context.Context, coldTier bool) (*BlockMeta, erro
 	if err != nil {
 		return nil, err
 	}
+	var bloom [8]uint64
+	for _, s := range series {
+		for k, v := range s.Labels {
+			bloomAdd(&bloom, k, v)
+		}
+	}
 	meta := BlockMeta{
 		BlockID:     blkID,
 		MinTS:       minTS,
@@ -432,7 +529,9 @@ func (e *Engine) SealBlock(ctx context.Context, coldTier bool) (*BlockMeta, erro
 		ByteLength:  uint64(len(encoded)),
 		SeriesCount: len(series),
 		SampleCount: totalSamples,
+		LabelBloom:  bloom,
 	}
+	e.putBlockCache(seqID, buildCachedBlock(series))
 	opRaw, _ := json.Marshal(tsOp{Kind: "seal", Block: &meta})
 	if _, _, err := e.rsm.Submit(ctx, e.nextReq("seal"), opRaw); err != nil {
 		_ = e.backend.DeleteBlob(ctx, tier, seqID)
@@ -443,8 +542,74 @@ func (e *Engine) SealBlock(ctx context.Context, coldTier bool) (*BlockMeta, erro
 	return &meta, nil
 }
 
+func (e *Engine) putBlockCache(seqID uint64, cb *cachedBlock) {
+	e.blkCacheMu.Lock()
+	if len(e.blkCache) >= e.blkMax {
+		clear(e.blkCache)
+	}
+	e.blkCache[seqID] = cb
+	e.blkCacheMu.Unlock()
+}
+
+func (e *Engine) loadBlock(ctx context.Context, blk BlockMeta) (*cachedBlock, error) {
+	e.blkCacheMu.RLock()
+	if cb, ok := e.blkCache[blk.BlobSeqID]; ok {
+		e.blkCacheMu.RUnlock()
+		return cb, nil
+	}
+	e.blkCacheMu.RUnlock()
+
+	raw, err := e.backend.ReadBlob(ctx, blk.Tier, blk.BlobSeqID)
+	if err != nil {
+		return nil, fmt.Errorf("read tsdb block %s (%s): %w", blk.BlockID, blk.Tier, err)
+	}
+	decoded, err := DecodeBlock(raw)
+	if err != nil {
+		return nil, err
+	}
+	cb := buildCachedBlock(decoded)
+	e.putBlockCache(blk.BlobSeqID, cb)
+	return cb, nil
+}
+
+// selectHeadCandidates uses the inverted postings index to narrow hot head series
+// using the smallest matching "=" posting list before evaluating remaining matchers.
+func (f *tsFSM) selectHeadCandidatesLocked(matchers []LabelMatcher) []*headSeries {
+	var smallest map[string]struct{}
+	hasEq := false
+	for _, m := range matchers {
+		if m.Op == "=" {
+			hasEq = true
+			p := f.postings[m.Name+"="+m.Value]
+			if len(p) == 0 {
+				return nil
+			}
+			if smallest == nil || len(p) < len(smallest) {
+				smallest = p
+			}
+		}
+	}
+	if !hasEq {
+		out := make([]*headSeries, 0, len(f.head))
+		for _, hs := range f.head {
+			if matchAll(hs.Labels, matchers) {
+				out = append(out, hs)
+			}
+		}
+		return out
+	}
+	out := make([]*headSeries, 0, len(smallest))
+	for key := range smallest {
+		if hs := f.head[key]; hs != nil && matchAll(hs.Labels, matchers) {
+			out = append(out, hs)
+		}
+	}
+	return out
+}
+
 // QueryRange evaluates a PromQL-subset query over [startMS, endMS], merging sealed Cold EC
-// FStore Blocks (pruned by time bounds) with live Hot Head samples.
+// FStore Blocks (pruned by time bounds + 512-bit Label Bloom Filter + decoded block cache)
+// with live Hot Head samples accelerated by the inverted postings index.
 func (e *Engine) QueryRange(ctx context.Context, expr string, startMS, endMS int64) ([]SeriesData, error) {
 	pq, err := ParsePromQL(expr)
 	if err != nil {
@@ -457,21 +622,19 @@ func (e *Engine) QueryRange(ctx context.Context, expr string, startMS, endMS int
 	err = e.rsm.Read(ctx, func() error {
 		e.fsm.mu.RLock()
 		defer e.fsm.mu.RUnlock()
-		for _, blk := range e.fsm.blocks {
-			if blk.MaxTS >= startMS && blk.MinTS <= endMS {
-				candidateBlocks = append(candidateBlocks, blk)
+		for i := range e.fsm.blocks {
+			blk := &e.fsm.blocks[i]
+			if blk.MaxTS >= startMS && blk.MinTS <= endMS && blockMayMatch(blk, pq.Matchers) {
+				candidateBlocks = append(candidateBlocks, *blk)
 			}
 		}
-		for key, hs := range e.fsm.head {
-			if !matchAll(hs.Labels, pq.Matchers) {
-				continue
-			}
+		for _, hs := range e.fsm.selectHeadCandidatesLocked(pq.Matchers) {
 			for _, sp := range hs.Samples {
 				if sp.TimestampMS >= startMS && sp.TimestampMS <= endMS {
-					sd := merged[key]
+					sd := merged[hs.Key]
 					if sd == nil {
 						sd = &SeriesData{Labels: hs.Labels}
-						merged[key] = sd
+						merged[hs.Key] = sd
 					}
 					sd.Samples = append(sd.Samples, sp)
 				}
@@ -483,19 +646,30 @@ func (e *Engine) QueryRange(ctx context.Context, expr string, startMS, endMS int
 		return nil, err
 	}
 
-	// Load matching Cold/Hot sealed blocks from FStore.
+	// Load matching Cold/Hot sealed blocks from immutable cache or FStore.
 	for _, blk := range candidateBlocks {
-		raw, err := e.backend.ReadBlob(ctx, blk.Tier, blk.BlobSeqID)
-		if err != nil {
-			return nil, fmt.Errorf("read tsdb block %s (%s): %w", blk.BlockID, blk.Tier, err)
-		}
-		decoded, err := DecodeBlock(raw)
+		cb, err := e.loadBlock(ctx, blk)
 		if err != nil {
 			return nil, err
 		}
-		for _, s := range decoded {
+		var candIndices []int
+		hasEq := false
+		for _, m := range pq.Matchers {
+			if m.Op == "=" {
+				hasEq = true
+				idxs := cb.postings[m.Name+"="+m.Value]
+				if len(idxs) == 0 {
+					candIndices = nil
+					break
+				}
+				if candIndices == nil || len(idxs) < len(candIndices) {
+					candIndices = idxs
+				}
+			}
+		}
+		visit := func(s SeriesData) {
 			if !matchAll(s.Labels, pq.Matchers) {
-				continue
+				return
 			}
 			key := canonicalKey(s.Labels)
 			for _, sp := range s.Samples {
@@ -507,6 +681,15 @@ func (e *Engine) QueryRange(ctx context.Context, expr string, startMS, endMS int
 					}
 					sd.Samples = append(sd.Samples, sp)
 				}
+			}
+		}
+		if hasEq {
+			for _, idx := range candIndices {
+				visit(cb.series[idx])
+			}
+		} else {
+			for _, s := range cb.series {
+				visit(s)
 			}
 		}
 	}

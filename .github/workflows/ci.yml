@@ -1,0 +1,33 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ftsdb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ftsdb
+      - uses: actions/checkout@v4
+        with:
+          repository: youyou-myheart/fstore-rsm
+          path: fstore-rsm
+      - uses: actions/checkout@v4
+        with:
+          repository: youyou-myheart/FStore
+          path: _upstream/FStore
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Run Full CI Pipeline (Vet + UT + E2E + Fault + Gate + Bench)
+        run: bash scripts/run_pipeline.sh
+      - name: Build Binary
+        run: make build

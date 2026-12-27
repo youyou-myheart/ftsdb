@@ -209,7 +209,6 @@ func Open(ctx context.Context, o Options) (*Engine, error) {
 		Authority:       auth,
 		StateMachine:    fsm,
 		MaxBatchOps:     512,
-		BatchLinger:     2 * time.Millisecond,
 		SegmentMaxBytes: 16 << 20,
 		ColdCheckpoints: o.ColdChunks,
 	})
