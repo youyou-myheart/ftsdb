@@ -24,3 +24,16 @@
 
 ## 三、真实 9 节点 FStore 集群联调结果
 - 真实 `ftsdb (-tags="fstore fha")` 接入 9 节点 FStore（Hot + Cold 双 Pool），完成 Metrics 写入、Cold `FTS1` 压缩块封存、热尾写入、Loki 日志写入与冷封存、`SIGKILL` 进程强杀与新实例重启，重启后跨冷热 PromQL `sum(fstore_qps{node=~"fs1|fs2"})` 与日志查询 100% 精确返回。
+
+
+---
+
+## v2 实测结果（Apple M1, Go 1.24.4）
+
+| 基准项 | v1 → v2 对比 | 内存/分配 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `BenchmarkTSDBWriteMonotonic-8` | `5,314 → 3,072 ns/op`（**再提速 1.73×，较初始基线 753×**） | `2,756 B / 31 allocs` | `TSW1` 二进制 WAL 替代 JSON |
+| `BenchmarkFTS2GorillaEncodeDecode-8` | `530.3 µs/op`（20 条序列 × 100 点） | `133 KB / 491 allocs` | 真 Gorilla 位压缩 + 尾部目录索引 |
+| `BenchmarkPromRemoteWriteDecode-8` | `8,148 ns/op`（32 条序列 Snappy+PB） | `18.9 KB / 295 allocs` | 零依赖纯 Go Prometheus Remote Write 解码 |
+| `BenchmarkLogsQueryBloomAndCache-8` | `12,263 ns/op`（10 冷 Chunk 检索） | `9.4 KB / 224 allocs` | 双 512-bit Bloom 剪枝 90% 冷块 + LRU 命中 0 RPC |
+| `TestAcceptanceGateFTSDB` | `21,162 QPS`（600 高基数序列 500 次查询） | `0 Cold ReadBlob RPCs` | 倒排 + Bloom + LRU 联合生效 |

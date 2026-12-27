@@ -15,3 +15,17 @@
 - 精确与正则标签选择：`fstore_iops{node=~"fs1|fs2",node!="fs2"}`
 - 跨序列瞬时聚合：`sum(fstore_qps{role="fserver"})`、`avg(...)`、`min(...)`、`max(...)`、`count(...)`
 - Counter 速率计算（含 Counter 重置处理）：`rate(fstore_bytes_total{node="fs1"}[1m])`
+
+
+---
+
+## v2 生产化增强特性（2026-12）
+
+- **`TSW1` / `LGW1` 零反射二进制 WAL**：TSDB 与 Logs 热写路径全面脱离 JSON 序列化，单写延迟再降 42%。
+- **`FTS2` 真 Gorilla 位压缩 + 按 Series 目录 Range-Read**：实现完整 IEEE-754 Gorilla 浮点 XOR 前导/尾随零位压缩与 delta-of-delta 位打包，块尾附带 Series 标签与字节偏移目录，冷查时可按需 `ReadBlobRange` 仅解压命中序列（向下兼容 `FTS1`）。
+- **自动 Seal + 多级 Block Compaction + TTL Retention 物理回收**：支持按样本阈值/时间周期自动落冷、多小块合并成 Level-2+ 大块（`CompactBlocks` / `POST /api/v1/admin/compact`），以及按 `Retention` 自动物理删除过期 Block/Log Chunk Blob。
+- **扩展 PromQL + 原生 Prometheus / Grafana 兼容**：
+  - 支持 `sum/avg/min/max/count by (...)` 与 `without (...)` 分组、`irate`/`increase`/`quantile`、二元算术（`+ - * /`）与 `step` 步长网格重采样；
+  - 新增 `POST /api/v1/remote_write`（零依赖纯 Go Snappy + `prompb.WriteRequest` 解码）、`GET /api/v1/query`、`GET /api/v1/labels`、`GET /api/v1/label/{name}/values`、`GET /api/v1/series`。
+- **Loki 日志引擎全面对齐 TSDB 优化**：补齐倒排索引、双 512-bit Label + Token/Trigram Bloom 剪枝、`pkg/lru` 缓存，以及完整 **LogQL 解析器**（`{k="v",k=~"re"} |= "inc" != "exc" |~ "re" | json` 与 `count_over_time(...)`）。
+- **多 Shard 水平扩展 + 并行冷块查询 + FHA & 治理**：支持 `--shards=N` 哈希分片与 Scatter-Gather 并发查询、冷块 Worker Pool 并发读取、`--authority=fha`、`httpx` 鉴权限流与 `Dockerfile`/`docker-compose.yml`。

@@ -63,3 +63,28 @@ curl -s "http://127.0.0.1:9300/loki/api/v1/query_range?service=fmeta&contains=el
 ## 四、健康检查与自监控
 - `GET /healthz`
 - `GET /metrics`（`ftsdb_ingested_samples_total`、`ftsdb_sealed_blocks_total`、`ftsdb_ingested_log_lines_total`）
+
+
+---
+
+## v2 多 Shard、Prometheus Remote Write、LogQL 与容器部署
+
+```bash
+# 启动 4 分片 FTSDB + 自动落冷 + 7 天 TTL 回收
+./bin/ftsdb \
+  --listen=:9300 --shards=4 \
+  --fstore-master=127.0.0.1:8100 --fstore-hot-pool=default --fstore-cold-pool=ec_cold \
+  --auto-seal-samples=50000 --auto-seal-interval=60s --retention=168h
+
+# PromQL 扩展查询（by 分组 + 二元算术 + step 对齐）
+curl -G "http://127.0.0.1:9300/api/v1/query_range" \
+  --data-urlencode 'query=sum by (zone) (http_err) / sum by (zone) (http_req) * 100' \
+  --data-urlencode 'start=0' --data-urlencode 'step=15000'
+
+# LogQL 完整查询（正则标签 + 行过滤 + JSON 字段提取）
+curl -G "http://127.0.0.1:9300/loki/api/v1/query_range" \
+  --data-urlencode 'query={service="fos",level=~"err|warn"} |= "timeout" != "health" | json'
+
+# Docker Compose 一键启动
+docker compose -f deploy/docker-compose.yml up --build
+```

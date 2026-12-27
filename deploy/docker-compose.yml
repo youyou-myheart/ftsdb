@@ -1,0 +1,18 @@
+services:
+  ftsdb:
+    build: ..
+    command:
+      - "--listen=:9300"
+      - "--node-id=ftsdb-1"
+      - "--shards=4"
+      - "--auto-seal-samples=50000"
+      - "--auto-seal-interval=60s"
+      - "--retention=168h"
+    environment:
+      - FSTORE_MASTER=${FSTORE_MASTER:-}
+      - FSTORE_HOT_POOL=${FSTORE_HOT_POOL:-}
+      - FSTORE_COLD_POOL=${FSTORE_COLD_POOL:-}
+      - API_AUTH_TOKEN=${API_AUTH_TOKEN:-}
+    ports:
+      - "9300:9300"
+    restart: unless-stopped
