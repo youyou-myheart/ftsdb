@@ -17,6 +17,7 @@ jobs:
       PIPELINE_IN_CONTAINER: "1"
       GOWORK: "off"
       CGO_ENABLED: "1"
+      GOFLAGS: "-buildvcs=false"
     steps:
       - uses: actions/checkout@v4
       - name: Run Full CI Pipeline in Docker Linux (Vet + UT + E2E + Fault + Gate + Bench)

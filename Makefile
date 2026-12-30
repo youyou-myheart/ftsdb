@@ -1,7 +1,8 @@
 .PHONY: build vet ut e2e fault gate bench pipeline test-fstore
 
 build:
-	go build -o bin/ftsdb ./cmd/ftsdb
+	mkdir -p bin
+	go build -buildvcs=false -o bin/ftsdb ./cmd/ftsdb
 
 vet:
 	go vet ./...
