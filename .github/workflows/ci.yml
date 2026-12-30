@@ -10,14 +10,16 @@ on:
 jobs:
   pipeline:
     runs-on: ubuntu-latest
+    container:
+      image: golang:1.24-bookworm
     env:
       GOPROXY: "https://proxy.golang.org,direct"
+      PIPELINE_IN_CONTAINER: "1"
+      GOWORK: "off"
+      CGO_ENABLED: "1"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.24"
-      - name: Run Full CI Pipeline (Vet + UT + E2E + Fault + Gate + Bench)
+      - name: Run Full CI Pipeline in Docker Linux (Vet + UT + E2E + Fault + Gate + Bench)
         run: bash scripts/run_pipeline.sh
-      - name: Build Binary
+      - name: Build Linux Binary
         run: make build
